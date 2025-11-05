@@ -1,0 +1,215 @@
+/**
+ * Copyright (c) 2024-2025 Stone Rhino and contributors.
+ *
+ * MIT License (http://opensource.org/licenses/MIT)
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+ * associated documentation files (the "Software"), to deal in the Software without restriction,
+ * including without limitation the rights to use, copy, modify, merge, publish, distribute,
+ * sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or
+ * substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+ * NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+#include <gtest/gtest.h>
+
+#include "engine.h"
+
+namespace Wge {
+namespace Integration {
+TEST(RuleEvaluateLogicTest, evluateLogic) {
+  // Test that all variables will be evaluated and the action will be executed every time when the
+  // each variable is matched.
+  // And any variable is matched, the rule will be matched, and msg and logdata macro will be
+  // evaluated.
+  {
+    const std::string directive = R"(
+        SecRuleEngine On
+        SecAction "phase:1,setvar:tx.foo1=%42ar,setvar:tx.foo2=bar123,setvar:tx.foo3=bar,setvar:tx.foo4=BAR"
+        SecRule TX:foo1|TX:foo2|TX:foo3|TX:foo4 "@streq bar" \
+        "id:1, \
+        phase:1, \
+        pass, \
+        t:none, \
+        t:urlDecode, \
+        t:lowercase, \
+        msg:'tx.test=%{tx.test}', \
+        logdata:'%{MATCHED_VAR_NAME}=%{MATCHED_VAR} %{MATCHED_VARS_NAMES}=%{MATCHED_VARS}', \
+        setvar:tx.test=+1")";
+
+    Engine engine(spdlog::level::trace);
+    auto result = engine.load(directive);
+    engine.init();
+    auto t = engine.makeTransaction();
+    ASSERT_TRUE(result.has_value());
+
+    bool matched = false;
+    t->processRequestHeaders(nullptr, nullptr, 0, [&](const Rule& rule) { matched = true; });
+    EXPECT_EQ(std::get<int64_t>(t->getVariable("test")), 3);
+    EXPECT_TRUE(matched);
+    EXPECT_EQ(t->getMsgMacroExpanded(), "tx.test=3");
+    EXPECT_EQ(t->getLogDataMacroExpanded(), "TX:foo4=bar TX:foo1=bar");
+  }
+
+  // Test that chained rule is matched, and starter rule is matched.
+  {
+    const std::string directive = R"(
+        SecRuleEngine On
+        SecAction "phase:1,setvar:tx.foo1=bar,setvar:tx.foo2=bar123,setvar:tx.foo3=bar,setvar:tx.foo4=BAR"
+        SecRule TX:foo1|TX:foo2|TX:foo3|TX:foo4 "@streq bar" \
+        "id:1, \
+        phase:1, \
+        pass, \
+        t:none, \
+        t:lowercase, \
+        msg:'tx.test=%{tx.test}', \
+        logdata:'%{MATCHED_VAR_NAME}=%{MATCHED_VAR} %{MATCHED_VARS_NAMES}=%{MATCHED_VARS}', \
+        chain, \
+        setvar:tx.test=+1"
+          SecRule TX:foo1 "@streq bar" "setvar:tx.chain=true")";
+
+    Engine engine(spdlog::level::off);
+    auto result = engine.load(directive);
+    engine.init();
+    auto t = engine.makeTransaction();
+    ASSERT_TRUE(result.has_value());
+
+    bool matched = false;
+    t->processRequestHeaders(nullptr, nullptr, 0, [&](const Rule& rule) { matched = true; });
+    EXPECT_EQ(std::get<int64_t>(t->getVariable("test")), 3);
+    EXPECT_TRUE(matched);
+    EXPECT_EQ(t->getMsgMacroExpanded(), "tx.test=3");
+    EXPECT_EQ(t->getLogDataMacroExpanded(), "TX:foo4=bar TX:foo1=bar");
+    EXPECT_EQ(std::get<std::string_view>(t->getVariable("chain")), "true");
+  }
+
+  // Test that chained rule is not matched, and starter rule is not matched, and the msg and logdata
+  // macro will not be evaluated. But the action will be executed.
+  {
+    const std::string directive = R"(
+        SecRuleEngine On
+        SecAction "phase:1,setvar:tx.foo1=bar,setvar:tx.foo2=bar123,setvar:tx.foo3=bar,setvar:tx.foo4=BAR"
+        SecRule TX:foo1|TX:foo2|TX:foo3|TX:foo4 "@streq bar" \
+        "id:1, \
+        phase:1, \
+        pass, \
+        t:none, \
+        t:lowercase, \
+        msg:'tx.test=%{tx.test}', \
+        logdata:'%{MATCHED_VAR_NAME}=%{MATCHED_VAR}  %{MATCHED_VARS_NAMES}=%{MATCHED_VARS}', \
+        chain, \
+        setvar:tx.test=+1"
+          SecRule TX:foo1 "@streq bar12" "setvar:tx.chain=true")";
+
+    Engine engine(spdlog::level::off);
+    auto result = engine.load(directive);
+    engine.init();
+    auto t = engine.makeTransaction();
+    ASSERT_TRUE(result.has_value());
+
+    bool matched = false;
+    t->processRequestHeaders(nullptr, nullptr, 0, [&](const Rule& rule) { matched = true; });
+    EXPECT_EQ(std::get<int64_t>(t->getVariable("test")), 3);
+    EXPECT_FALSE(matched);
+    EXPECT_TRUE(t->getMsgMacroExpanded().empty());
+    EXPECT_TRUE(t->getLogDataMacroExpanded().empty());
+  }
+}
+
+TEST(RuleEvaluateLogicTest, exceptVariable) {
+  // Test that the except variable is won't be evaluated.
+  {
+    const std::string directive = R"(
+        SecRuleEngine On
+        SecAction "phase:1,setvar:tx.foo1=bar,setvar:tx.foo2=bar123,setvar:tx.foo3=bar,setvar:tx.foo4=BAR"
+        SecRule TX:foo1|TX:foo2|TX:foo3|TX:foo4|!TX:foo1|TX  "@streq bar" \
+        "id:1, \
+        phase:1, \
+        pass, \
+        t:none, \
+        t:lowercase, \
+        msg:'tx.test=%{tx.test}', \
+        logdata:'%{MATCHED_VARS_NAMES}=%{MATCHED_VARS} %{MATCHED_VAR_NAME}=%{MATCHED_VAR}', \
+        setvar:tx.test=+1")";
+
+    Engine engine(spdlog::level::trace);
+    auto result = engine.load(directive);
+    engine.init();
+    auto t = engine.makeTransaction();
+    ASSERT_TRUE(result.has_value());
+
+    bool matched = false;
+    t->processRequestHeaders(nullptr, nullptr, 0, [&](const Rule& rule) { matched = true; });
+    EXPECT_EQ(std::get<int64_t>(t->getVariable("test")), 4);
+    EXPECT_TRUE(matched);
+    EXPECT_EQ(t->getMsgMacroExpanded(), "tx.test=4");
+    // The first matched variable is TX:foo3, and last matched variable is TX:foo4.
+    EXPECT_EQ(t->getLogDataMacroExpanded(), "TX:foo3=bar TX:foo4=bar");
+  }
+
+  // Test that the except variable is specified by the regex.
+  {
+    const std::string directive = R"(
+        SecRuleEngine On
+        SecAction "phase:1,setvar:tx.foo1=bar,setvar:tx.foo2=bar123,setvar:tx.foo3=bar,setvar:tx.foo4=BAR"
+        SecRule TX:foo1|TX:foo2|TX:foo3|TX:foo4|!TX:/.+1/|TX  "@streq bar" \
+        "id:1, \
+        phase:1, \
+        pass, \
+        t:none, \
+        t:lowercase, \
+        msg:'tx.test=%{tx.test}', \
+        logdata:'%{MATCHED_VARS_NAMES}=%{MATCHED_VARS} %{MATCHED_VAR_NAME}=%{MATCHED_VAR}', \
+        setvar:tx.test=+1")";
+
+    Engine engine(spdlog::level::trace);
+    auto result = engine.load(directive);
+    engine.init();
+    auto t = engine.makeTransaction();
+    ASSERT_TRUE(result.has_value());
+
+    bool matched = false;
+    t->processRequestHeaders(nullptr, nullptr, 0, [&](const Rule& rule) { matched = true; });
+    EXPECT_EQ(std::get<int64_t>(t->getVariable("test")), 4);
+    EXPECT_TRUE(matched);
+    EXPECT_EQ(t->getMsgMacroExpanded(), "tx.test=4");
+    // The first matched variable is TX:foo3, and last matched variable is TX:foo4.
+    EXPECT_EQ(t->getLogDataMacroExpanded(), "TX:foo3=bar TX:foo4=bar");
+  }
+
+  // Test that the except collection is won't be evaluated.
+  {
+    const std::string directive = R"(
+        SecRuleEngine On
+        SecAction "phase:1,setvar:tx.foo1=bar,setvar:tx.foo2=bar123,setvar:tx.foo3=bar,setvar:tx.foo4=BAR"
+        SecRule TX:foo1|TX:foo2|TX:foo3|TX:foo4|!TX "@streq bar" \
+        "id:1, \
+        phase:1, \
+        pass, \
+        t:none, \
+        t:lowercase, \
+        msg:'tx.test=%{tx.test}', \
+        logdata:'%{MATCHED_VAR_NAME}=%{MATCHED_VAR} %{MATCHED_VARS_NAMES}=%{MATCHED_VARS}', \
+        setvar:tx.test=+1")";
+
+    Engine engine(spdlog::level::off);
+    auto result = engine.load(directive);
+    engine.init();
+    auto t = engine.makeTransaction();
+    ASSERT_TRUE(result.has_value());
+
+    bool matched = false;
+    t->processRequestHeaders(nullptr, nullptr, 0, [&](const Rule& rule) { matched = true; });
+    EXPECT_FALSE(t->hasVariable("test"));
+    EXPECT_FALSE(matched);
+  }
+}
+} // namespace Integration
+} // namespace Wge
